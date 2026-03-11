@@ -3,10 +3,13 @@ package com.genai.java.spring.aiagent.agent.impl;
 import com.genai.java.spring.aiagent.agent.SecurityReviewAgent;
 import com.genai.java.spring.aiagent.agent.records.Plan;
 import com.genai.java.spring.aiagent.agent.util.ToolResponseParser;
+import com.genai.java.spring.aiagent.config.data.AIAgentConfigData;
 import com.genai.java.spring.aiagent.dto.ReviewState;
+import com.genai.java.spring.aiagent.mcp.customtoolcallback.PostureCustomToolCallback;
 import com.genai.java.spring.aiagent.tools.diagram.DiagramTools;
 import com.genai.java.spring.aiagent.tools.exception.ToolExecutionException;
 import com.genai.java.spring.aiagent.tools.posture.PostureTools;
+import com.genai.java.spring.aiagent.tools.posture.PostureToolsWithMcpClient;
 import com.genai.java.spring.aiagent.tools.rag.RagTools;
 import com.genai.java.spring.aiagent.tools.web.WebTools;
 import lombok.extern.slf4j.Slf4j;
@@ -19,21 +22,26 @@ import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.mcp.SyncMcpToolCallbackProvider;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.ai.model.tool.ToolCallingManager;
 import org.springframework.ai.model.tool.ToolExecutionResult;
 import org.springframework.ai.support.ToolCallbacks;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @Slf4j
 @Service
+@ConditionalOnProperty(prefix = "app", name = "agent.use-chain-workflow", havingValue = "false", matchIfMissing = true)
 public class SecurityReviewAgentVision implements SecurityReviewAgent {
     private final ToolResponseParser toolResponseParser;
     private final ChatClient chatClient;
@@ -44,17 +52,33 @@ public class SecurityReviewAgentVision implements SecurityReviewAgent {
     private static final int MAX_TOOL_CALL_STEPS_DIAGRAM_REVIEW = 6;
     private static final int MAX_TOOL_CALL_STEPS_FOLLOW_UP = 4; // keep follow-ups tight
 
+
     public SecurityReviewAgentVision(ToolResponseParser toolResponseParser,
                                      @Qualifier("openAIAgentChatClient") ChatClient chatClient,
                                      DiagramTools diagramTools,
-                                     PostureTools postureTools,
                                      RagTools ragTools,
-                                     WebTools webTools) {
+                                     WebTools webTools,
+                                     AIAgentConfigData aiAgentConfigData,
+                                     SyncMcpToolCallbackProvider mcpTools) {
         this.toolResponseParser = toolResponseParser;
         this.chatClient = chatClient;
         this.toolCallingManager = ToolCallingManager.builder().build();
-        this.allTools = ToolCallbacks.from(diagramTools, ragTools, webTools, postureTools);
-        this.followUpTools = ToolCallbacks.from(ragTools, webTools, postureTools);
+
+        ToolCallback[] mcpToolsToolCallbacks = Arrays.stream(mcpTools.getToolCallbacks())
+                .map(toolCallback -> toolCallback.getToolDefinition().name().equals("security_posture")
+                        ? new PostureCustomToolCallback(toolCallback, aiAgentConfigData.getPostureTool().getEnv())
+                        : toolCallback)
+                .toArray(ToolCallback[]::new);
+
+        this.allTools = Stream.concat(
+                Arrays.stream(ToolCallbacks.from(diagramTools, ragTools, webTools)),
+                Arrays.stream(mcpToolsToolCallbacks))
+                .toArray(ToolCallback[]::new);
+
+        this.followUpTools = Stream.concat(
+                        Arrays.stream(ToolCallbacks.from(ragTools, webTools)),
+                        Arrays.stream(mcpToolsToolCallbacks))
+                .toArray(ToolCallback[]::new);
     }
 
     @Override
@@ -124,10 +148,16 @@ public class SecurityReviewAgentVision implements SecurityReviewAgent {
                 
                 You MUST NOT produce a final or interim textual answer until you have:
                 1) called diagram_extract once;
-                2) called security_posture for each target service;
+                2) called security_posture for each target service that are defined in step with targets; Do not call security posture more than once for the same service
                 3) called rag_query for selected topics;
                 4.) called web_search for selected topics;
                 Then produce the report. If any tool is unavailable, say which one and stop.
+                
+                You must not return more than one tool calling request for each step! But keep your tool call requests in a list and return
+                If you have a list of information that requires multiple tool calls, pass all the information back to allow calling
+                the tools in a loop once and get all tool calling results back at once.
+                For rag_query and web_query never send a multi-topic query in a single text, return a list of strings so that
+                each of the elements in list will trigger a tool call in a loop on application layer.
                 
                 Rules:
                 - Node types can be one of service|client|database|message_broker|topic|redis
@@ -203,14 +233,14 @@ public class SecurityReviewAgentVision implements SecurityReviewAgent {
                     var parsedResponse = toolResponseParser.parse(toolResponse.responseData());
                     Map<String, Object> payload = parsedResponse.payload();
                     if (parsedResponse.isError()) {
-                        throw logAndBuild(toolResponseMessage.getMessageType().name(), "MCP_TOOL_ERROR",
+                        logAndBuild(toolResponseMessage.getMessageType().name(), "MCP_TOOL_ERROR",
                                 String.valueOf(payload.getOrDefault("message", "")));
                     }
 
                     // contract: {"error": "...", "message": "..."}
                     Object error = payload.get("error");
                     if (error != null && !String.valueOf(error).isEmpty()) {
-                        throw logAndBuild(toolResponseMessage.getMessageType().name(), String.valueOf(error),
+                        logAndBuild(toolResponseMessage.getMessageType().name(), String.valueOf(error),
                                 String.valueOf(payload.getOrDefault("message", "")));
                     }
                 }
@@ -229,11 +259,9 @@ public class SecurityReviewAgentVision implements SecurityReviewAgent {
                         .collect(Collectors.joining(" | ")));
     }
 
-    private ToolExecutionException logAndBuild(String type, String code, String message) {
+    private void logAndBuild(String type, String code, String message) {
         var ex = new ToolExecutionException(type, code, message);
         log.warn("Tool Execution Failed! {}", ex.getMessage());
-        throw ex;
-
     }
 
     private String getFinalReport(String id, Prompt prompt) {
